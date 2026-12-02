@@ -1,7 +1,7 @@
 name: Build SukiSU+SUSFS kernel (pdx234)
 
 # 目标设备：Sony Xperia 1 V (XQ-DQ72 / pdx234)
-# 系统：LineageOS 24.0 NIGHTLY 24.0-20261025-NIGHTLY-pdx234
+# 系统：LineageOS 24.0 NIGHTLY 24.0-20261129-NIGHTLY-pdx234
 # 内核：5.15.211-gdb39b3851f98 (GKI 5.15, commit db39b3851f98)
 #
 # 在原「内置 SukiSU」基础上叠加 SUSFS v2.3.0：
@@ -31,7 +31,8 @@ env:
   SUKISU_REPO: SukiSU-Ultra/SukiSU-Ultra
   # builtin 分支 2026-10-29 的 HEAD
   SUKISU_COMMIT: b16e899a555e9b96aa1225f049cd7274820ca5b8
-  BOOT_URL: https://mirrorbits.lineageos.org/full/pdx234/20261025/boot.img
+  MOUNT_HIDE_FIX: 1cfa57340590971cba7521ed536da8ebbedc5f0a
+  BOOT_URL: https://mirrorbits.lineageos.org/full/pdx234/20261129/boot.img
   LOCALVER: "-gdb39b3851f98"
   EXPECTED_RELEASE: "5.15.211-gdb39b3851f98"
   KSU_VER: "41100"
@@ -106,6 +107,13 @@ jobs:
           grep -q 'config KSU_SUSFS' sukisu-src/kernel/Kconfig
           echo "SukiSU builtin OK"
           sed -n '30,45p' sukisu-src/kernel/Kconfig
+
+      - name: Backport the upstream mount_hide crash fix
+        working-directory: sukisu-src
+        run: |
+          curl -fsSL --retry 3 "https://github.com/SukiSU-Nova/SukiSU-Nova/commit/${MOUNT_HIDE_FIX}.patch" -o ../mount-hide.patch
+          echo "f843be4bc06dbd1b279dcbec60991f25401c111b365b93e0c939eecaac6518e3  ../mount-hide.patch" | sha256sum -c -
+          patch --batch --forward --fuzz=0 -p1 < ../mount-hide.patch
 
       - name: Integrate SukiSU into kernel tree
         run: |
@@ -279,7 +287,7 @@ jobs:
         run: |
           curl -fsSL "$BOOT_URL" -o boot-stock.img
           ls -lh boot-stock.img
-          sha256sum boot-stock.img
+          echo "f19622bdba8c9cc14ccf8b42d96dd95382cbdd49e74801b3f38203aea40abfb1  boot-stock.img" | sha256sum -c -
           python3 scripts/repack_boot.py boot-stock.img kernel/arch/arm64/boot/Image boot-new.img
           ls -lh boot-new.img
           sha256sum boot-new.img
