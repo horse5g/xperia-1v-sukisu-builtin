@@ -17,7 +17,7 @@ name: Build SukiSU+SUSFS kernel (pdx234)
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, dev/mount-diagnostics ]
     paths:
       - '.github/workflows/build-kernel.yml'
       - 'patches/**'
@@ -137,6 +137,7 @@ jobs:
           cp -v ../susfs/include/linux/susfs_def.h include/linux/susfs_def.h
           patch -p1 -F0 --no-backup-if-mismatch < ../patches/50_add_susfs_in_kernel.patch
           patch -p1 -F0 --no-backup-if-mismatch < ../patches/51_fix_sukisu_builtin_compat.patch
+          patch -p1 -F0 --no-backup-if-mismatch < ../patches/52_mount_diagnostics.patch
           echo "=== SUSFS 版本 ==="
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "=== 关键 hook 落点 ==="
@@ -296,7 +297,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: pdx234-kernelsu-susfs
+          name: pdx234-kernelsu-susfs-diagnostics
           path: |
             kernel/arch/arm64/boot/Image
             boot-new.img

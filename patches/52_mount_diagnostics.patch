@@ -1,0 +1,193 @@
+diff --git a/drivers/kernelsu/feature/mount_hide.c b/drivers/kernelsu/feature/mount_hide.c
+index e4f3800..0b359a4 100644
+--- a/drivers/kernelsu/feature/mount_hide.c
++++ b/drivers/kernelsu/feature/mount_hide.c
+@@ -1,4 +1,7 @@
+ #include <linux/version.h>
++#include <linux/atomic.h>
++#include <linux/moduleparam.h>
++#include <linux/pdx234_mount_diagnostics.h>
+ #include <linux/cache.h>
+ #include <linux/compiler.h>
+ #include <linux/cred.h>
+@@ -98,7 +101,7 @@ struct ksu_proc_mounts {
+ typedef int (*ksu_show_fn)(struct seq_file *, struct vfsmount *);
+ 
+ static DEFINE_MUTEX(ksu_mount_hide_mutex);
+-static bool ksu_mount_hide_enabled __read_mostly = false;
++static bool ksu_mount_hide_enabled __read_mostly = true;
+ static bool ksu_mount_hide_running __read_mostly = false;
+ 
+ static ksu_show_fn ksu_orig_show_vfsmnt;
+@@ -246,7 +249,43 @@ static bool ksu_should_hide_mount_for_current(void)
+     return true;
+ }
+ 
+-static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
++enum ksu_mount_file {
++    KSU_MOUNT_FILE_NONE = 0,
++    KSU_MOUNT_FILE_MOUNTS,
++    KSU_MOUNT_FILE_MOUNTINFO,
++    KSU_MOUNT_FILE_MOUNTSTATS,
++};
++
++struct ksu_mount_counters {
++    atomic64_t eligible, attached, susfs, unknown, omitted;
++};
++
++static struct ksu_mount_counters mount_counts[KSU_MOUNT_FILE_MOUNTSTATS + 1];
++
++static int mount_stats_get(char *buf, const struct kernel_param *kp)
++{
++    static const char *const names[] = {
++        [KSU_MOUNT_FILE_MOUNTS] = "mounts",
++        [KSU_MOUNT_FILE_MOUNTINFO] = "mountinfo",
++        [KSU_MOUNT_FILE_MOUNTSTATS] = "mountstats",
++    };
++    int i, len = scnprintf(buf, PAGE_SIZE, "file eligible_reads attachments susfs_reads unknown_reads omitted_records\n");
++
++    for (i = KSU_MOUNT_FILE_MOUNTS; i <= KSU_MOUNT_FILE_MOUNTSTATS; i++) {
++        struct ksu_mount_counters *c = &mount_counts[i];
++
++        len += scnprintf(buf + len, PAGE_SIZE - len, "%s %lld %lld %lld %lld %lld\n",
++                         names[i], atomic64_read(&c->eligible), atomic64_read(&c->attached),
++                         atomic64_read(&c->susfs), atomic64_read(&c->unknown),
++                         atomic64_read(&c->omitted));
++    }
++    return len;
++}
++
++static const struct kernel_param_ops mount_stats_ops = { .get = mount_stats_get };
++module_param_cb(mount_stats, &mount_stats_ops, NULL, 0400);
++
++static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig, enum ksu_mount_file kind)
+ {
+     size_t start;
+     int ret;
+@@ -264,33 +303,30 @@ static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu
+         return 0; /* nothing emitted */
+ 
+     if (ksu_region_has_marker(m->buf + start, m->count - start) ||
+-        ksu_region_has_mount_list(m->buf + start, m->count - start) || ksu_mnt_root_hidden(mnt))
++        ksu_region_has_mount_list(m->buf + start, m->count - start) || ksu_mnt_root_hidden(mnt)) {
++        atomic64_inc(&mount_counts[kind].omitted);
+         m->count = start; /* erase the record */
++    }
+ 
+     return 0;
+ }
+ 
+ static int __nocfi ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+ {
+-    return ksu_filter_show(m, mnt, ksu_orig_show_vfsmnt);
++    return ksu_filter_show(m, mnt, ksu_orig_show_vfsmnt, KSU_MOUNT_FILE_MOUNTS);
+ }
+ 
+ static int __nocfi ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+ {
+-    return ksu_filter_show(m, mnt, ksu_orig_show_mountinfo);
++    return ksu_filter_show(m, mnt, ksu_orig_show_mountinfo, KSU_MOUNT_FILE_MOUNTINFO);
+ }
+ 
+ static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+ {
+-    return ksu_filter_show(m, mnt, ksu_orig_show_vfsstat);
++    return ksu_filter_show(m, mnt, ksu_orig_show_vfsstat, KSU_MOUNT_FILE_MOUNTSTATS);
+ }
+ 
+-enum ksu_mount_file {
+-    KSU_MOUNT_FILE_NONE = 0,
+-    KSU_MOUNT_FILE_MOUNTS,
+-    KSU_MOUNT_FILE_MOUNTINFO,
+-    KSU_MOUNT_FILE_MOUNTSTATS,
+-};
++
+ 
+ static enum ksu_mount_file ksu_mount_file_type(struct file *file)
+ {
+@@ -318,13 +354,15 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
+     struct seq_file *m;
+     struct ksu_proc_mounts *p;
+     ksu_show_fn expected, filter;
++    enum ksu_mount_file kind;
+ 
+     if (!(mask & MAY_READ))
+         return 0;
+     if (unlikely(!ksu_mount_hide_running || !ksu_mount_hide_enabled))
+         return 0;
+ 
+-    switch (ksu_mount_file_type(file)) {
++    kind = ksu_mount_file_type(file);
++    switch (kind) {
+     case KSU_MOUNT_FILE_MOUNTS:
+         expected = ksu_orig_show_vfsmnt;
+         filter = ksu_show_vfsmnt;
+@@ -344,6 +382,7 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
+     if (!ksu_should_hide_mount_for_current())
+         return 0;
+ 
++    atomic64_inc(&mount_counts[kind].eligible);
+     m = file->private_data;
+     if (unlikely(!m || !m->private))
+         return 0;
+@@ -351,10 +390,18 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
+     if (p->show == filter)
+         return 0; /* already installed for this file */
+     if (unlikely(p->show != expected)) {
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++        if (pdx234_mount_uses_susfs(m)) {
++            atomic64_inc(&mount_counts[kind].susfs);
++            return 0;
++        }
++#endif
++        atomic64_inc(&mount_counts[kind].unknown);
+         pr_warn_once("mount_hide: proc_mounts show mismatch, not filtering\n");
+         return 0;
+     }
+     p->show = filter;
++    atomic64_inc(&mount_counts[kind].attached);
+     return 0;
+ }
+ 
+diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
+index 4499feb..33b75ac 100644
+--- a/fs/proc_namespace.c
++++ b/fs/proc_namespace.c
+@@ -14,6 +14,7 @@
+ #include <linux/sched/task.h>
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ #include <linux/susfs_def.h>
++#include <linux/pdx234_mount_diagnostics.h>
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+ #include "proc/internal.h" /* only for get_proc_task() in ->open() */
+@@ -397,6 +398,15 @@ static int susfs_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+ out:
+ 	return err;
+ }
++
++bool pdx234_mount_uses_susfs(struct seq_file *seq)
++{
++	const struct proc_mounts *mounts = seq->private;
++
++	return mounts->show == susfs_show_vfsmnt ||
++	       mounts->show == susfs_show_mountinfo ||
++	       mounts->show == susfs_show_vfsstat;
++}
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+ static int mounts_open_common(struct inode *inode, struct file *file,
+diff --git a/include/linux/pdx234_mount_diagnostics.h b/include/linux/pdx234_mount_diagnostics.h
+new file mode 100644
+index 0000000..0b2ce77
+--- /dev/null
++++ b/include/linux/pdx234_mount_diagnostics.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_PDX234_MOUNT_DIAGNOSTICS_H
++#define _LINUX_PDX234_MOUNT_DIAGNOSTICS_H
++
++struct seq_file;
++bool pdx234_mount_uses_susfs(struct seq_file *seq);
++
++#endif
